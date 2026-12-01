@@ -1,6 +1,7 @@
 package com.example.macrohud
 
 import android.content.ComponentName
+import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Handler
@@ -9,11 +10,11 @@ import android.os.IBinder
 import android.util.Log
 import rikka.shizuku.Shizuku
 
-class ShizukuTouchController {
+class ShizukuTouchController(private val context: Context? = null) {
 
     companion object {
         private const val TAG = "ShizukuTouchController"
-        private const val MOVE_THROTTLE_MS = 16L
+        private const val MOVE_THROTTLE_MS = 16L // ~60Hz throttling taaki UI/Binder jam na ho
     }
 
     private val workerThread = HandlerThread("MacroTouchWorker").apply { start() }
@@ -26,10 +27,16 @@ class ShizukuTouchController {
     private var isBound = false
 
     @Volatile
+    private var isHolding = false
+
+    @Volatile
     private var lastMoveDispatchMs = 0L
 
+    private val appId: String
+        get() = context?.packageName ?: BuildConfig.APPLICATION_ID
+
     private val userServiceArgs = Shizuku.UserServiceArgs(
-        ComponentName(BuildConfig.APPLICATION_ID, TouchUserService::class.java.name)
+        ComponentName(appId, TouchUserService::class.java.name)
     )
         .daemon(false)
         .processNameSuffix("touch_service")
@@ -48,6 +55,7 @@ class ShizukuTouchController {
         override fun onServiceDisconnected(name: ComponentName?) {
             touchService = null
             isBound = false
+            isHolding = false
             Log.d(TAG, "TouchUserService disconnected")
         }
     }
@@ -82,10 +90,19 @@ class ShizukuTouchController {
         } finally {
             touchService = null
             isBound = false
+            isHolding = false
+        }
+    }
+
+    private fun ensureBoundIfNeeded() {
+        if (!isBound && isShizukuReady()) {
+            bind()
         }
     }
 
     fun injectDown(x: Float, y: Float) {
+        ensureBoundIfNeeded()
+        isHolding = true
         lastMoveDispatchMs = 0L
         workerHandler.post {
             try {
@@ -97,6 +114,7 @@ class ShizukuTouchController {
     }
 
     fun injectMove(x: Float, y: Float) {
+        if (!isHolding) return
         val now = System.currentTimeMillis()
         if (now - lastMoveDispatchMs < MOVE_THROTTLE_MS) return
         lastMoveDispatchMs = now
@@ -111,6 +129,8 @@ class ShizukuTouchController {
     }
 
     fun injectUp(x: Float, y: Float) {
+        if (!isHolding) return
+        isHolding = false
         workerHandler.post {
             try {
                 touchService?.injectUp(x, y)
@@ -121,6 +141,7 @@ class ShizukuTouchController {
     }
 
     fun injectTap(x: Float, y: Float) {
+        ensureBoundIfNeeded()
         workerHandler.post {
             try {
                 touchService?.injectTap(x, y)
@@ -130,7 +151,14 @@ class ShizukuTouchController {
         }
     }
 
+    fun releaseIfHolding(x: Float, y: Float) {
+        if (isHolding) {
+            injectUp(x, y)
+        }
+    }
+
     fun destroy() {
+        isHolding = false
         unbind()
         workerHandler.removeCallbacksAndMessages(null)
         workerThread.quitSafely()
