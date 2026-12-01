@@ -5,5 +5,6 @@ interface ITouchService {
     void injectMove(float x, float y) = 2;
     void injectUp(float x, float y) = 3;
     void injectTap(float x, float y) = 4;
+    String getStatus() = 5;
     void destroy() = 16777114;
 }
