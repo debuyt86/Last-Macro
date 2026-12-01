@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.MacroHUD" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#00E5FF</item>
+        <item name="colorPrimaryVariant">#00B8D4</item>
+        <item name="colorOnPrimary">#000000</item>
+        <item name="colorSecondary">#FF6D00</item>
+        <item name="android:windowBackground">#121418</item>
+        <item name="android:statusBarColor">#121418</item>
+        <item name="android:navigationBarColor">#121418</item>
+    </style>
+</resources>
