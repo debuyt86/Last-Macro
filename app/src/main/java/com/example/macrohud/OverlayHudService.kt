@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Color
@@ -43,25 +44,58 @@ class OverlayHudService : Service() {
         private const val MOVE_SLOP_PX = 18f
     }
 
-    private lateinit var windowManager: WindowManager
-    private lateinit var configStore: MacroConfigStore
-    private lateinit var touchController: ShizukuTouchController
+    private data class HudButtonState(
+        val id: Int,
+        var x: Int,
+        var y: Int,
+        var delayMs: Long,
+        var isLocked: Boolean
+    )
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val sequenceRunnables = mutableListOf<Runnable>()
+    private class HudConfigStore(context: Context) {
+        private val prefs: SharedPreferences =
+            context.getSharedPreferences("macro_hud_prefs", Context.MODE_PRIVATE)
 
-    // Top HUD Control Bar
-    private var topBarView: LinearLayout? = null
-    private var topBarParams: WindowManager.LayoutParams? = null
-    private var btnMasterLock: TextView? = null
+        var holdButtonX: Int
+            get() = prefs.getInt("hold_x", 650)
+            set(value) = prefs.edit().putInt("hold_x", value).apply()
 
-    // Primary HOLD DRAG button
-    private var holdButtonView: TextView? = null
-    private var holdButtonParams: WindowManager.LayoutParams? = null
+        var holdButtonY: Int
+            get() = prefs.getInt("hold_y", 420)
+            set(value) = prefs.edit().putInt("hold_y", value).apply()
 
-    // Sequence buttons B1..B4
+        var isMasterLocked: Boolean
+            get() = prefs.getBoolean("master_locked", false)
+            set(value) = prefs.edit().putBoolean("master_locked", value).apply()
+
+        var activeButtonCount: Int
+            get() = prefs.getInt("active_count", 3).coerceIn(1, 4)
+            set(value) = prefs.edit().putInt("active_count", value.coerceIn(1, 4)).apply()
+
+        fun getSequenceButton(id: Int): HudButtonState {
+            val defaultX = 220 + (id - 1) * 140
+            val defaultY = 260
+            return HudButtonState(
+                id = id,
+                x = prefs.getInt("btn_${id}_x", defaultX),
+                y = prefs.getInt("btn_${id}_y", defaultY),
+                delayMs = prefs.getLong("btn_${id}_delay", 45L),
+                isLocked = prefs.getBoolean("btn_${id}_locked", false)
+            )
+        }
+
+        fun saveSequenceButton(state: HudButtonState) {
+            prefs.edit()
+                .putInt("btn_${state.id}_x", state.x)
+                .putInt("btn_${state.id}_y", state.y)
+                .putLong("btn_${state.id}_delay", state.delayMs.coerceAtLeast(0L))
+                .putBoolean("btn_${state.id}_locked", state.isLocked)
+                .apply()
+        }
+    }
+
     private data class SequenceButtonHolder(
-        val state: SequenceButtonState,
+        val state: HudButtonState,
         val container: FrameLayout,
         val mainCircle: TextView,
         val removeBadge: TextView,
@@ -69,13 +103,27 @@ class OverlayHudService : Service() {
         var lockToggleRunnable: Runnable? = null
     )
 
+    private lateinit var windowManager: WindowManager
+    private lateinit var configStore: HudConfigStore
+    private lateinit var touchController: ShizukuTouchController
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val sequenceRunnables = mutableListOf<Runnable>()
+
+    private var topBarView: LinearLayout? = null
+    private var topBarParams: WindowManager.LayoutParams? = null
+    private var btnMasterLock: TextView? = null
+
+    private var holdButtonView: TextView? = null
+    private var holdButtonParams: WindowManager.LayoutParams? = null
+
     private val sequenceHolders = mutableMapOf<Int, SequenceButtonHolder>()
     private var timingDialog: AlertDialog? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        configStore = MacroConfigStore(this)
+        configStore = HudConfigStore(this)
         touchController = ShizukuTouchController(this)
         touchController.bind()
 
@@ -326,7 +374,7 @@ class OverlayHudService : Service() {
                     else -> false
                 }
             } else {
-                // Button ke theek bahar (8dp upar) touch inject karein taaki overlay खुद touch block na kare
+                // Button ke theek bahar (8dp upar) touch inject karein taaki overlay touch block na kare
                 val baseTargetX = params.x + (v.width / 2f)
                 val baseTargetY = (params.y - dp(8)).coerceAtLeast(10).toFloat()
 
@@ -410,7 +458,7 @@ class OverlayHudService : Service() {
         }
     }
 
-    private fun addSequenceButtonView(state: SequenceButtonState, totalCount: Int) {
+    private fun addSequenceButtonView(state: HudButtonState, totalCount: Int) {
         val containerSize = dp(56)
         val circleSize = dp(46)
         val badgeSize = dp(18)
@@ -584,7 +632,7 @@ class OverlayHudService : Service() {
         val oldCount = configStore.activeButtonCount
         if (oldCount <= 1) return
 
-        val remaining = mutableListOf<SequenceButtonState>()
+        val remaining = mutableListOf<HudButtonState>()
         for (id in 1..oldCount) {
             if (id != removedId) {
                 remaining.add(configStore.getSequenceButton(id))
@@ -615,12 +663,11 @@ class OverlayHudService : Service() {
 
         var cumulativeDelayMs = 0L
         for (holder in lockedHolders) {
-            val stepDelay = holder.state.delayMs.coerceAtLeast(0L)
+            val stepDelay: Long = holder.state.delayMs.coerceAtLeast(0L)
             cumulativeDelayMs += stepDelay
 
             val tapRunnable = Runnable {
                 if (holder.state.isLocked && configStore.isMasterLocked) {
-                    // Overlay container ke theek upar (-6dp) tap inject karein taaki touch seedha game ko mile
                     val tapX = holder.layoutParams.x + (holder.mainCircle.width / 2f)
                     val tapY = (holder.layoutParams.y - dp(6)).coerceAtLeast(10).toFloat()
                     touchController.injectTap(tapX, tapY)
