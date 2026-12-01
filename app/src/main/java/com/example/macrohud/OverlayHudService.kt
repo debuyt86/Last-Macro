@@ -1,5 +1,9 @@
 package com.example.macrohud
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.app.AlertDialog
 import android.app.Notification
 import android.app.NotificationChannel
@@ -25,6 +29,8 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -109,14 +115,26 @@ class OverlayHudService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sequenceRunnables = mutableListOf<Runnable>()
+    private val activeRippleViews = mutableSetOf<View>()
 
+    // Top Bar
     private var topBarView: LinearLayout? = null
     private var topBarParams: WindowManager.LayoutParams? = null
+    private var statusDotView: TextView? = null
     private var btnMasterLock: TextView? = null
+    private var lastErrorToastTime = 0L
 
+    // Primary HOLD DRAG button + visible target crosshair
     private var holdButtonView: TextView? = null
     private var holdButtonParams: WindowManager.LayoutParams? = null
+    private var crosshairView: TextView? = null
+    private var crosshairParams: WindowManager.LayoutParams? = null
 
+    // Live animated drag indicator dot (shows exact injected touch coordinate)
+    private var liveDragDotView: View? = null
+    private var liveDragDotParams: WindowManager.LayoutParams? = null
+
+    // Sequence buttons B1..B4
     private val sequenceHolders = mutableMapOf<Int, SequenceButtonHolder>()
     private var timingDialog: AlertDialog? = null
 
@@ -125,11 +143,23 @@ class OverlayHudService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         configStore = HudConfigStore(this)
         touchController = ShizukuTouchController(this)
+
+        touchController.onStatusChanged = { ready, msg ->
+            updateStatusDot(ready)
+            if (!ready && msg.startsWith("ERR:")) {
+                val now = System.currentTimeMillis()
+                if (now - lastErrorToastTime > 3000L) {
+                    lastErrorToastTime = now
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         touchController.bind()
 
         startAsSpecialUseForegroundService()
         createTopControlBar()
-        createHoldDragButton()
+        createHoldDragButtonAndCrosshair()
+        createLiveDragDot()
         rebuildSequenceButtons()
     }
 
@@ -188,6 +218,32 @@ class OverlayHudService : Service() {
         }
     }
 
+    private fun createOverlayParams(
+        width: Int,
+        height: Int,
+        touchable: Boolean
+    ): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!touchable) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        return WindowManager.LayoutParams(
+            width,
+            height,
+            overlayLayoutType(),
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
     private fun getScreenBounds(): Pair<Int, Int> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.currentWindowMetrics.bounds
@@ -201,7 +257,7 @@ class OverlayHudService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Top HUD Bar ("⏱️ Time" and "🔓 B4" / "🔒 B4")
+    // 1. Top HUD Bar (Status Dot + "⏱️ Time" + "🔓 B4" / "🔒 B4")
     // -------------------------------------------------------------------------
     private fun createTopControlBar() {
         val bar = LinearLayout(this).apply {
@@ -212,6 +268,21 @@ class OverlayHudService : Service() {
                 setColor(Color.parseColor("#CC111827"))
                 cornerRadius = dp(20).toFloat()
                 setStroke(dp(1), Color.parseColor("#374151"))
+            }
+        }
+
+        val statusDot = TextView(this).apply {
+            text = "🔴"
+            textSize = 12f
+            setPadding(dp(4), dp(4), dp(6), dp(4))
+            setOnClickListener {
+                touchController.bind()
+                touchController.refreshStatusAsync()
+                Toast.makeText(
+                    this@OverlayHudService,
+                    "Shizuku: ${touchController.lastStatus}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
 
@@ -246,50 +317,55 @@ class OverlayHudService : Service() {
             leftMargin = dp(6)
         }
 
+        bar.addView(statusDot)
         bar.addView(btnTime)
         bar.addView(lockBtn, lockParams)
 
         val (screenW, _) = getScreenBounds()
-        val params = WindowManager.LayoutParams(
+        val params = createOverlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayLayoutType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
+            touchable = true
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = (screenW - dp(175)).coerceAtLeast(dp(12))
+            x = (screenW - dp(210)).coerceAtLeast(dp(12))
             y = dp(16)
         }
 
         topBarView = bar
         topBarParams = params
+        statusDotView = statusDot
         btnMasterLock = lockBtn
         updateMasterLockVisuals()
+        updateStatusDot(touchController.isConnected() && touchController.lastStatus.startsWith("OK"))
 
         windowManager.addView(bar, params)
     }
 
+    private fun updateStatusDot(ready: Boolean) {
+        statusDotView?.text = if (ready) "🟢" else "🔴"
+    }
+
     private fun toggleMasterLock() {
         cancelPendingSequence()
-        val hp = holdButtonParams
-        val hv = holdButtonView
-        if (hp != null && hv != null) {
-            val targetX = hp.x + (hv.width / 2f)
-            val targetY = (hp.y - dp(8)).coerceAtLeast(10).toFloat()
-            touchController.releaseIfHolding(targetX, targetY)
-        }
+        hideLiveDragDot()
+        val (tx, ty) = getCrosshairScreenCenter()
+        touchController.releaseIfHolding(tx, ty)
 
         configStore.isMasterLocked = !configStore.isMasterLocked
         if (configStore.isMasterLocked) {
             touchController.bind()
         }
         updateMasterLockVisuals()
-        updateHoldButtonVisuals()
+        updateHoldButtonVisuals(isPressed = false)
+        updateAllSequenceTouchability()
+
         Toast.makeText(
             this,
-            if (configStore.isMasterLocked) "HUD Locked (Live Trigger Ready)" else "HUD Unlocked (Drag to Position)",
+            if (configStore.isMasterLocked) {
+                "LOCKED: Ready (B1-B4 pass-through ON)"
+            } else {
+                "UNLOCKED: Drag HUD & align '+' on Fire button"
+            },
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -307,12 +383,44 @@ class OverlayHudService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Primary "HOLD\nDRAG" Button
+    // 2. Primary "HOLD\nDRAG" Button + Target Crosshair (+) + Live Drag Dot
     // -------------------------------------------------------------------------
-    private fun createHoldDragButton() {
-        val sizePx = dp(68)
+    private fun createHoldDragButtonAndCrosshair() {
+        val sizePx = dp(64)
+        val crosshairSize = dp(24)
         val (screenW, screenH) = getScreenBounds()
 
+        val startX = configStore.holdButtonX.coerceIn(0, (screenW - sizePx).coerceAtLeast(0))
+        val startY = configStore.holdButtonY.coerceIn(dp(36), (screenH - sizePx).coerceAtLeast(dp(36)))
+
+        // Non-touchable crosshair target right above HOLD DRAG button
+        val crosshair = TextView(this).apply {
+            text = "+"
+            gravity = Gravity.CENTER
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FACC15"))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#55EF4444"))
+                setStroke(dp(1), Color.parseColor("#FACC15"))
+            }
+        }
+
+        val chParams = createOverlayParams(
+            crosshairSize,
+            crosshairSize,
+            touchable = false
+        ).apply {
+            x = startX + (sizePx - crosshairSize) / 2
+            y = (startY - crosshairSize - dp(4)).coerceAtLeast(dp(4))
+        }
+
+        crosshairView = crosshair
+        crosshairParams = chParams
+        windowManager.addView(crosshair, chParams)
+
+        // Primary HOLD DRAG button
         val button = TextView(this).apply {
             text = "HOLD\nDRAG"
             gravity = Gravity.CENTER
@@ -321,27 +429,25 @@ class OverlayHudService : Service() {
             setTextColor(Color.WHITE)
         }
 
-        val params = WindowManager.LayoutParams(
+        val params = createOverlayParams(
             sizePx,
             sizePx,
-            overlayLayoutType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
+            touchable = true
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = configStore.holdButtonX.coerceIn(0, (screenW - sizePx).coerceAtLeast(0))
-            y = configStore.holdButtonY.coerceIn(0, (screenH - sizePx).coerceAtLeast(0))
+            x = startX
+            y = startY
         }
 
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
+        var dragStartTargetX = 0f
+        var dragStartTargetY = 0f
         var activePointerId = MotionEvent.INVALID_POINTER_ID
 
         button.setOnTouchListener { v, event ->
-            // Anti-Loop Guard: Injected/synthetic touches ko ignore karein
+            // Anti-Loop Guard: Synthetic touches ignore karein
             if (event.deviceId <= 0) return@setOnTouchListener false
 
             val locked = configStore.isMasterLocked
@@ -361,23 +467,21 @@ class OverlayHudService : Service() {
                         val dx = (event.rawX - initialTouchX).toInt()
                         val dy = (event.rawY - initialTouchY).toInt()
                         params.x = (initialX + dx).coerceIn(0, (maxW - v.width).coerceAtLeast(0))
-                        params.y = (initialY + dy).coerceIn(0, (maxH - v.height).coerceAtLeast(0))
+                        params.y = (initialY + dy).coerceIn(dp(34), (maxH - v.height).coerceAtLeast(dp(34)))
                         windowManager.updateViewLayout(v, params)
+                        syncCrosshairToHoldButton()
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         activePointerId = MotionEvent.INVALID_POINTER_ID
                         configStore.holdButtonX = params.x
                         configStore.holdButtonY = params.y
+                        syncCrosshairToHoldButton()
                         true
                     }
                     else -> false
                 }
             } else {
-                // Button ke theek bahar (8dp upar) touch inject karein taaki overlay touch block na kare
-                val baseTargetX = params.x + (v.width / 2f)
-                val baseTargetY = (params.y - dp(8)).coerceAtLeast(10).toFloat()
-
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         cancelPendingSequence()
@@ -386,8 +490,16 @@ class OverlayHudService : Service() {
                         initialTouchX = event.rawX
                         initialTouchY = event.rawY
 
-                        v.alpha = 0.95f
-                        touchController.injectDown(baseTargetX, baseTargetY)
+                        val (tx, ty) = getCrosshairScreenCenter()
+                        dragStartTargetX = tx
+                        dragStartTargetY = ty
+
+                        animateHoldButtonPress(v, pressed = true)
+                        updateHoldButtonVisuals(isPressed = true)
+                        showLiveDragDotAt(tx, ty)
+                        spawnTouchRipple(tx, ty, Color.parseColor("#FACC15"))
+
+                        touchController.injectDown(tx, ty)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -395,18 +507,25 @@ class OverlayHudService : Service() {
                         if (pointerIndex >= 0) {
                             val dragDx = event.rawX - initialTouchX
                             val dragDy = event.rawY - initialTouchY
-                            touchController.injectMove(baseTargetX + dragDx, baseTargetY + dragDy)
+                            val curX = dragStartTargetX + dragDx
+                            val curY = dragStartTargetY + dragDy
+                            showLiveDragDotAt(curX, curY)
+                            touchController.injectMove(curX, curY)
                         }
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         val dragDx = event.rawX - initialTouchX
                         val dragDy = event.rawY - initialTouchY
+                        val endX = dragStartTargetX + dragDx
+                        val endY = dragStartTargetY + dragDy
 
-                        v.alpha = 0.82f
                         activePointerId = MotionEvent.INVALID_POINTER_ID
+                        animateHoldButtonPress(v, pressed = false)
+                        updateHoldButtonVisuals(isPressed = false)
+                        hideLiveDragDot()
 
-                        touchController.injectUp(baseTargetX + dragDx, baseTargetY + dragDy)
+                        touchController.injectUp(endX, endY)
                         executeLockedSequenceOnce()
                         true
                     }
@@ -417,29 +536,204 @@ class OverlayHudService : Service() {
 
         holdButtonView = button
         holdButtonParams = params
-        updateHoldButtonVisuals()
+        updateHoldButtonVisuals(isPressed = false)
         windowManager.addView(button, params)
     }
 
-    private fun updateHoldButtonVisuals() {
+    private fun syncCrosshairToHoldButton() {
+        val hp = holdButtonParams ?: return
+        val hv = holdButtonView ?: return
+        val cp = crosshairParams ?: return
+        val cv = crosshairView ?: return
+
+        val holdW = if (hv.width > 0) hv.width else dp(64)
+        val chW = if (cv.width > 0) cv.width else dp(24)
+        val chH = if (cv.height > 0) cv.height else dp(24)
+
+        cp.x = hp.x + (holdW - chW) / 2
+        cp.y = (hp.y - chH - dp(4)).coerceAtLeast(dp(4))
+        try {
+            windowManager.updateViewLayout(cv, cp)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun getCrosshairScreenCenter(): Pair<Float, Float> {
+        val cv = crosshairView
+        if (cv != null && cv.isAttachedToWindow) {
+            val loc = IntArray(2)
+            cv.getLocationOnScreen(loc)
+            return Pair(loc[0] + cv.width / 2f, loc[1] + cv.height / 2f)
+        }
+        val cp = crosshairParams
+        if (cp != null) {
+            return Pair(cp.x + dp(12).toFloat(), cp.y + dp(12).toFloat())
+        }
+        return Pair(500f, 500f)
+    }
+
+    private fun updateHoldButtonVisuals(isPressed: Boolean) {
         val locked = configStore.isMasterLocked
         holdButtonView?.apply {
-            alpha = 0.82f
+            alpha = if (isPressed) 1.0f else 0.85f
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(
-                    if (locked) Color.parseColor("#DC2626") else Color.parseColor("#2563EB")
+                    when {
+                        isPressed -> Color.parseColor("#F59E0B")
+                        locked -> Color.parseColor("#DC2626")
+                        else -> Color.parseColor("#2563EB")
+                    }
                 )
                 setStroke(
-                    dp(2),
-                    if (locked) Color.parseColor("#FCA5A5") else Color.parseColor("#93C5FD")
+                    dp(if (isPressed) 3 else 2),
+                    when {
+                        isPressed -> Color.parseColor("#FEF08A")
+                        locked -> Color.parseColor("#FCA5A5")
+                        else -> Color.parseColor("#93C5FD")
+                    }
                 )
             }
         }
     }
 
+    private fun animateHoldButtonPress(view: View, pressed: Boolean) {
+        val targetScale = if (pressed) 0.88f else 1.0f
+        view.animate()
+            .scaleX(targetScale)
+            .scaleY(targetScale)
+            .setDuration(if (pressed) 70L else 130L)
+            .setInterpolator(if (pressed) DecelerateInterpolator() else OvershootInterpolator(1.8f))
+            .start()
+    }
+
+    private fun createLiveDragDot() {
+        val dotSize = dp(26)
+        val dot = View(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#AA38BDF8"))
+                setStroke(dp(2), Color.parseColor("#FACC15"))
+            }
+        }
+        val params = createOverlayParams(dotSize, dotSize, touchable = false).apply {
+            x = 0
+            y = 0
+        }
+        liveDragDotView = dot
+        liveDragDotParams = params
+        windowManager.addView(dot, params)
+    }
+
+    private fun showLiveDragDotAt(screenX: Float, screenY: Float) {
+        val dot = liveDragDotView ?: return
+        val params = liveDragDotParams ?: return
+        val half = dp(13)
+        params.x = (screenX - half).toInt()
+        params.y = (screenY - half).toInt()
+        if (dot.visibility != View.VISIBLE) {
+            dot.visibility = View.VISIBLE
+        }
+        try {
+            windowManager.updateViewLayout(dot, params)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun hideLiveDragDot() {
+        liveDragDotView?.visibility = View.GONE
+    }
+
     // -------------------------------------------------------------------------
-    // 3. Programmable Sequence Buttons (B1..B4)
+    // 3. Touch Ripple & Sequence Button Pulse Animations
+    // -------------------------------------------------------------------------
+    private fun spawnTouchRipple(screenX: Float, screenY: Float, colorInt: Int) {
+        val sizePx = dp(48)
+        val ripple = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(3), colorInt)
+            }
+            scaleX = 0.3f
+            scaleY = 0.3f
+            alpha = 1.0f
+        }
+
+        val params = createOverlayParams(sizePx, sizePx, touchable = false).apply {
+            x = (screenX - sizePx / 2f).toInt()
+            y = (screenY - sizePx / 2f).toInt()
+        }
+
+        try {
+            windowManager.addView(ripple, params)
+            activeRippleViews.add(ripple)
+        } catch (_: Throwable) {
+            return
+        }
+
+        val animSet = AnimatorSet().apply {
+            playTogether(
+                ObjectAnimator.ofFloat(ripple, View.SCALE_X, 0.3f, 1.5f),
+                ObjectAnimator.ofFloat(ripple, View.SCALE_Y, 0.3f, 1.5f),
+                ObjectAnimator.ofFloat(ripple, View.ALPHA, 1.0f, 0.0f)
+            )
+            duration = 280L
+            interpolator = DecelerateInterpolator()
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    activeRippleViews.remove(ripple)
+                    try {
+                        windowManager.removeView(ripple)
+                    } catch (_: Throwable) {
+                    }
+                }
+            })
+        }
+        animSet.start()
+    }
+
+    private fun animateSequenceButtonFire(holder: SequenceButtonHolder) {
+        val circle = holder.mainCircle
+
+        // Flash bright yellow/cyan immediately
+        circle.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#FACC15"))
+            setStroke(dp(3), Color.WHITE)
+        }
+        circle.setTextColor(Color.parseColor("#0F172A"))
+
+        val upX = ObjectAnimator.ofFloat(circle, View.SCALE_X, 1.0f, 1.32f)
+        val upY = ObjectAnimator.ofFloat(circle, View.SCALE_Y, 1.0f, 1.32f)
+        val downX = ObjectAnimator.ofFloat(circle, View.SCALE_X, 1.32f, 1.0f)
+        val downY = ObjectAnimator.ofFloat(circle, View.SCALE_Y, 1.32f, 1.0f)
+
+        val grow = AnimatorSet().apply {
+            playTogether(upX, upY)
+            duration = 90L
+        }
+        val shrink = AnimatorSet().apply {
+            playTogether(downX, downY)
+            duration = 160L
+            interpolator = OvershootInterpolator(1.6f)
+        }
+
+        AnimatorSet().apply {
+            playSequentially(grow, shrink)
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    circle.setTextColor(Color.WHITE)
+                    updateSequenceButtonVisuals(holder, configStore.activeButtonCount)
+                }
+            })
+            start()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Programmable Sequence Buttons (B1..B4)
     // -------------------------------------------------------------------------
     private fun rebuildSequenceButtons() {
         sequenceHolders.values.forEach { holder ->
@@ -464,7 +758,10 @@ class OverlayHudService : Service() {
         val badgeSize = dp(18)
         val (screenW, screenH) = getScreenBounds()
 
-        val container = FrameLayout(this)
+        val container = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
 
         val circle = TextView(this).apply {
             text = "B${state.id}"
@@ -498,15 +795,12 @@ class OverlayHudService : Service() {
         container.addView(circle, circleParams)
         container.addView(removeBadge, badgeParams)
 
-        val winParams = WindowManager.LayoutParams(
+        // Master locked होने पर B1-B4 pass-through (non-touchable) रहते हैं
+        val winParams = createOverlayParams(
             containerSize,
             containerSize,
-            overlayLayoutType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
+            touchable = !configStore.isMasterLocked
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
             x = state.x.coerceIn(0, (screenW - containerSize).coerceAtLeast(0))
             y = state.y.coerceIn(0, (screenH - containerSize).coerceAtLeast(0))
         }
@@ -522,7 +816,7 @@ class OverlayHudService : Service() {
         updateSequenceButtonVisuals(holder, totalCount)
 
         removeBadge.setOnClickListener {
-            if (holder.state.isLocked) return@setOnClickListener
+            if (holder.state.isLocked || configStore.isMasterLocked) return@setOnClickListener
             val currentCount = configStore.activeButtonCount
             if (currentCount <= 1) {
                 Toast.makeText(this, "Minimum 1 button required.", Toast.LENGTH_SHORT).show()
@@ -538,7 +832,7 @@ class OverlayHudService : Service() {
         var movedBeyondSlop = false
 
         circle.setOnTouchListener { _, event ->
-            if (event.deviceId <= 0) return@setOnTouchListener false
+            if (event.deviceId <= 0 || configStore.isMasterLocked) return@setOnTouchListener false
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -608,10 +902,31 @@ class OverlayHudService : Service() {
         windowManager.addView(container, winParams)
     }
 
+    private fun updateAllSequenceTouchability() {
+        val masterLocked = configStore.isMasterLocked
+        sequenceHolders.values.forEach { holder ->
+            if (masterLocked) {
+                holder.layoutParams.flags =
+                    holder.layoutParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            } else {
+                holder.layoutParams.flags =
+                    holder.layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            }
+            if (holder.container.isAttachedToWindow) {
+                try {
+                    windowManager.updateViewLayout(holder.container, holder.layoutParams)
+                } catch (_: Throwable) {
+                }
+            }
+            updateSequenceButtonVisuals(holder, configStore.activeButtonCount)
+        }
+    }
+
     private fun updateSequenceButtonVisuals(holder: SequenceButtonHolder, totalCount: Int) {
         val locked = holder.state.isLocked
+        val masterLocked = configStore.isMasterLocked
         holder.mainCircle.apply {
-            alpha = 0.85f
+            alpha = if (masterLocked) 0.72f else 0.88f
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(
@@ -625,7 +940,7 @@ class OverlayHudService : Service() {
         }
 
         holder.removeBadge.visibility =
-            if (!locked && totalCount > 1) View.VISIBLE else View.GONE
+            if (!locked && !masterLocked && totalCount > 1) View.VISIBLE else View.GONE
     }
 
     private fun removeSequenceButton(removedId: Int) {
@@ -649,7 +964,7 @@ class OverlayHudService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Sequence Execution (Runs ONLY Locked Buttons Once per Release)
+    // 5. Sequence Execution (Runs ONLY Locked Buttons Once per Release)
     // -------------------------------------------------------------------------
     private fun executeLockedSequenceOnce() {
         cancelPendingSequence()
@@ -668,8 +983,13 @@ class OverlayHudService : Service() {
 
             val tapRunnable = Runnable {
                 if (holder.state.isLocked && configStore.isMasterLocked) {
-                    val tapX = holder.layoutParams.x + (holder.mainCircle.width / 2f)
-                    val tapY = (holder.layoutParams.y - dp(6)).coerceAtLeast(10).toFloat()
+                    val loc = IntArray(2)
+                    holder.mainCircle.getLocationOnScreen(loc)
+                    val tapX = loc[0] + (holder.mainCircle.width / 2f)
+                    val tapY = loc[1] + (holder.mainCircle.height / 2f)
+
+                    animateSequenceButtonFire(holder)
+                    spawnTouchRipple(tapX, tapY, Color.parseColor("#38BDF8"))
                     touchController.injectTap(tapX, tapY)
                 }
             }
@@ -686,7 +1006,7 @@ class OverlayHudService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Custom Delay Timing Menu ("⏱️ Time")
+    // 6. Custom Delay Timing Menu ("⏱️ Time")
     // -------------------------------------------------------------------------
     private fun openTimingDialog() {
         timingDialog?.dismiss()
@@ -783,7 +1103,7 @@ class OverlayHudService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Orientation & Lifecycle Safety
+    // 7. Orientation & Lifecycle Safety
     // -------------------------------------------------------------------------
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -796,7 +1116,7 @@ class OverlayHudService : Service() {
         val bar = topBarView
         val barParams = topBarParams
         if (bar != null && barParams != null) {
-            val w = if (bar.width > 0) bar.width else dp(170)
+            val w = if (bar.width > 0) bar.width else dp(200)
             val h = if (bar.height > 0) bar.height else dp(42)
             barParams.x = barParams.x.coerceIn(0, (screenW - w).coerceAtLeast(0))
             barParams.y = barParams.y.coerceIn(0, (screenH - h).coerceAtLeast(0))
@@ -809,16 +1129,17 @@ class OverlayHudService : Service() {
         val hv = holdButtonView
         val hp = holdButtonParams
         if (hv != null && hp != null) {
-            val w = if (hv.width > 0) hv.width else dp(68)
-            val h = if (hv.height > 0) hv.height else dp(68)
+            val w = if (hv.width > 0) hv.width else dp(64)
+            val h = if (hv.height > 0) hv.height else dp(64)
             hp.x = hp.x.coerceIn(0, (screenW - w).coerceAtLeast(0))
-            hp.y = hp.y.coerceIn(0, (screenH - h).coerceAtLeast(0))
+            hp.y = hp.y.coerceIn(dp(34), (screenH - h).coerceAtLeast(dp(34)))
             configStore.holdButtonX = hp.x
             configStore.holdButtonY = hp.y
             try {
                 windowManager.updateViewLayout(hv, hp)
             } catch (_: Throwable) {
             }
+            syncCrosshairToHoldButton()
         }
 
         sequenceHolders.values.forEach { holder ->
@@ -843,13 +1164,16 @@ class OverlayHudService : Service() {
         timingDialog?.dismiss()
         timingDialog = null
 
-        val hp = holdButtonParams
-        val hv = holdButtonView
-        if (hp != null && hv != null) {
-            val targetX = hp.x + (hv.width / 2f)
-            val targetY = (hp.y - dp(8)).coerceAtLeast(10).toFloat()
-            touchController.releaseIfHolding(targetX, targetY)
+        val (tx, ty) = getCrosshairScreenCenter()
+        touchController.releaseIfHolding(tx, ty)
+
+        activeRippleViews.toList().forEach { v ->
+            try {
+                windowManager.removeView(v)
+            } catch (_: Throwable) {
+            }
         }
+        activeRippleViews.clear()
 
         sequenceHolders.values.forEach { holder ->
             holder.lockToggleRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -860,20 +1184,17 @@ class OverlayHudService : Service() {
         }
         sequenceHolders.clear()
 
-        holdButtonView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Throwable) {
+        listOf(liveDragDotView, crosshairView, holdButtonView, topBarView).forEach { v ->
+            if (v != null) {
+                try {
+                    windowManager.removeView(v)
+                } catch (_: Throwable) {
+                }
             }
         }
+        liveDragDotView = null
+        crosshairView = null
         holdButtonView = null
-
-        topBarView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Throwable) {
-            }
-        }
         topBarView = null
 
         mainHandler.removeCallbacksAndMessages(null)
