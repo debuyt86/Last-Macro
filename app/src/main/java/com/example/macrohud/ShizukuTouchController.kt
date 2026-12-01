@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import rikka.shizuku.Shizuku
 
@@ -14,9 +15,10 @@ class ShizukuTouchController(private val context: Context? = null) {
 
     companion object {
         private const val TAG = "ShizukuTouchController"
-        private const val MOVE_THROTTLE_MS = 16L // ~60Hz throttling taaki UI/Binder jam na ho
+        private const val MOVE_THROTTLE_MS = 12L
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val workerThread = HandlerThread("MacroTouchWorker").apply { start() }
     private val workerHandler = Handler(workerThread.looper)
 
@@ -31,6 +33,12 @@ class ShizukuTouchController(private val context: Context? = null) {
 
     @Volatile
     private var lastMoveDispatchMs = 0L
+
+    @Volatile
+    var lastStatus: String = "Connecting to Shizuku..."
+        private set
+
+    var onStatusChanged: ((ready: Boolean, status: String) -> Unit)? = null
 
     private val appId: String
         get() = context?.packageName ?: BuildConfig.APPLICATION_ID
@@ -48,7 +56,7 @@ class ShizukuTouchController(private val context: Context? = null) {
             if (service != null && service.pingBinder()) {
                 touchService = ITouchService.Stub.asInterface(service)
                 isBound = true
-                Log.d(TAG, "TouchUserService connected")
+                refreshStatusAsync()
             }
         }
 
@@ -56,7 +64,7 @@ class ShizukuTouchController(private val context: Context? = null) {
             touchService = null
             isBound = false
             isHolding = false
-            Log.d(TAG, "TouchUserService disconnected")
+            notifyStatus(false, "ERR:TouchUserService disconnected")
         }
     }
 
@@ -72,11 +80,19 @@ class ShizukuTouchController(private val context: Context? = null) {
     fun isConnected(): Boolean = isBound && touchService != null
 
     fun bind() {
-        if (!isShizukuReady() || isBound) return
+        if (!isShizukuReady()) {
+            notifyStatus(false, "ERR:Shizuku not running or permission not granted")
+            return
+        }
+        if (isBound) {
+            refreshStatusAsync()
+            return
+        }
         try {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to bind TouchUserService", t)
+            notifyStatus(false, "ERR:Bind failed (${t.message})")
         }
     }
 
@@ -94,6 +110,29 @@ class ShizukuTouchController(private val context: Context? = null) {
         }
     }
 
+    fun refreshStatusAsync() {
+        workerHandler.post {
+            val svc = touchService
+            if (svc == null) {
+                notifyStatus(false, "ERR:Shizuku TouchService not connected")
+                return@post
+            }
+            try {
+                val st = svc.status ?: "ERR:Empty status"
+                notifyStatus(st.startsWith("OK"), st)
+            } catch (t: Throwable) {
+                notifyStatus(false, "ERR:IPC failed (${t.message})")
+            }
+        }
+    }
+
+    private fun notifyStatus(ready: Boolean, msg: String) {
+        lastStatus = msg
+        mainHandler.post {
+            onStatusChanged?.invoke(ready, msg)
+        }
+    }
+
     private fun ensureBoundIfNeeded() {
         if (!isBound && isShizukuReady()) {
             bind()
@@ -105,10 +144,19 @@ class ShizukuTouchController(private val context: Context? = null) {
         isHolding = true
         lastMoveDispatchMs = 0L
         workerHandler.post {
+            val svc = touchService
+            if (svc == null) {
+                notifyStatus(false, "ERR:TouchService not ready")
+                return@post
+            }
             try {
-                touchService?.injectDown(x, y)
+                svc.injectDown(x, y)
+                val st = svc.status ?: "OK"
+                if (st.startsWith("ERR:")) {
+                    notifyStatus(false, st)
+                }
             } catch (t: Throwable) {
-                Log.e(TAG, "injectDown failed", t)
+                notifyStatus(false, "ERR:injectDown (${t.message})")
             }
         }
     }
@@ -143,10 +191,19 @@ class ShizukuTouchController(private val context: Context? = null) {
     fun injectTap(x: Float, y: Float) {
         ensureBoundIfNeeded()
         workerHandler.post {
+            val svc = touchService
+            if (svc == null) {
+                notifyStatus(false, "ERR:TouchService not ready")
+                return@post
+            }
             try {
-                touchService?.injectTap(x, y)
+                svc.injectTap(x, y)
+                val st = svc.status ?: "OK"
+                if (st.startsWith("ERR:")) {
+                    notifyStatus(false, st)
+                }
             } catch (t: Throwable) {
-                Log.e(TAG, "injectTap failed", t)
+                notifyStatus(false, "ERR:injectTap (${t.message})")
             }
         }
     }
@@ -159,6 +216,7 @@ class ShizukuTouchController(private val context: Context? = null) {
 
     fun destroy() {
         isHolding = false
+        onStatusChanged = null
         unbind()
         workerHandler.removeCallbacksAndMessages(null)
         workerThread.quitSafely()
