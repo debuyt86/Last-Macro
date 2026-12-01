@@ -15,6 +15,11 @@ android {
         versionName = "1.0.0"
     }
 
+    buildFeatures {
+        aidl = true
+        buildConfig = true
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
