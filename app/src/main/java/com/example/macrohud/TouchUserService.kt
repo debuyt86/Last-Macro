@@ -1,136 +1,132 @@
 package com.example.macrohud
 
-import android.annotation.SuppressLint
-import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
 import java.lang.reflect.Method
+import java.util.concurrent.Executors
 import kotlin.system.exitProcess
 
 class TouchUserService : ITouchService.Stub() {
 
-    private var inputManagerInstance: Any? = null
-    private var injectInputEventMethod: Method? = null
+    companion object {
+        private const val TAG = "TouchUserService"
+        // 0 = INJECT_INPUT_EVENT_MODE_ASYNC (क्योंकि 1 या 2 से फोन फ्रीज़/डेडलॉक होता है)
+        private const val INJECT_MODE_ASYNC = 0
+        private const val MOVE_THROTTLE_MS = 16L // ~60 FPS, ताकि InputDispatcher जाम न हो
+    }
+
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private var inputManagerObj: Any? = null
+    private var injectMethod: Method? = null
 
     @Volatile
-    private var activeDownTime: Long = 0L
+    private var isHolding = false
 
     @Volatile
-    private var isHolding: Boolean = false
+    private var currentDownTime = 0L
+
+    @Volatile
+    private var lastMoveTime = 0L
 
     init {
         initInputManager()
     }
 
-    @SuppressLint("PrivateApi")
     private fun initInputManager() {
         try {
-            val clazz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                try {
-                    Class.forName("android.hardware.input.InputManagerGlobal")
-                } catch (_: ClassNotFoundException) {
-                    Class.forName("android.hardware.input.InputManager")
-                }
-            } else {
-                Class.forName("android.hardware.input.InputManager")
-            }
-
-            val getInstance = clazz.getMethod("getInstance")
-            inputManagerInstance = getInstance.invoke(null)
-            injectInputEventMethod = clazz.getMethod(
+            val imClass = Class.forName("android.hardware.input.InputManager")
+            val getInstance = imClass.getMethod("getInstance")
+            inputManagerObj = getInstance.invoke(null)
+            injectMethod = imClass.getMethod(
                 "injectInputEvent",
                 InputEvent::class.java,
                 Int::class.javaPrimitiveType
             )
-        } catch (e: Throwable) {
-            e.printStackTrace()
+        } catch (t: Throwable) {
+            Log.e(TAG, "InputManager init failed", t)
         }
     }
 
-    private fun dispatchMotionEvent(
+    private fun injectEventSafe(
         downTime: Long,
         eventTime: Long,
         action: Int,
         x: Float,
-        y: Float,
-        pointerId: Int = 7
+        y: Float
     ) {
-        val manager = inputManagerInstance ?: return
-        val method = injectInputEventMethod ?: return
-
-        val props = arrayOf(
-            MotionEvent.PointerProperties().apply {
-                id = pointerId
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            }
-        )
-        val coords = arrayOf(
-            MotionEvent.PointerCoords().apply {
-                this.x = x
-                this.y = y
-                pressure = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) 0f else 1f
-                size = 1f
-            }
-        )
+        val im = inputManagerObj ?: return
+        val method = injectMethod ?: return
 
         val event = MotionEvent.obtain(
             downTime,
             eventTime,
             action,
-            1,
-            props,
-            coords,
-            0,
-            0,
-            1f,
-            1f,
-            0,
-            0,
-            InputDevice.SOURCE_TOUCHSCREEN,
+            x,
+            y,
             0
         )
-
         try {
-            // 0 = INJECT_INPUT_EVENT_MODE_ASYNC (non-blocking, prevents UI freeze)
-            method.invoke(manager, event, 0)
-        } catch (e: Throwable) {
-            e.printStackTrace()
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            method.invoke(im, event, INJECT_MODE_ASYNC)
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectEventSafe failed action=$action", t)
         } finally {
             event.recycle()
         }
     }
 
     override fun injectDown(x: Float, y: Float) {
-        val now = SystemClock.uptimeMillis()
-        activeDownTime = now
-        isHolding = true
-        dispatchMotionEvent(now, now, MotionEvent.ACTION_DOWN, x, y, pointerId = 7)
+        executor.execute {
+            if (isHolding) return@execute
+            val now = SystemClock.uptimeMillis()
+            currentDownTime = now
+            lastMoveTime = now
+            isHolding = true
+            injectEventSafe(now, now, MotionEvent.ACTION_DOWN, x, y)
+        }
     }
 
     override fun injectMove(x: Float, y: Float) {
-        if (!isHolding) return
         val now = SystemClock.uptimeMillis()
-        dispatchMotionEvent(activeDownTime, now, MotionEvent.ACTION_MOVE, x, y, pointerId = 7)
+        if (!isHolding || (now - lastMoveTime) < MOVE_THROTTLE_MS) return
+        lastMoveTime = now
+
+        executor.execute {
+            if (!isHolding) return@execute
+            val eventTime = SystemClock.uptimeMillis()
+            injectEventSafe(currentDownTime, eventTime, MotionEvent.ACTION_MOVE, x, y)
+        }
     }
 
     override fun injectUp(x: Float, y: Float) {
-        if (!isHolding) return
-        val now = SystemClock.uptimeMillis()
-        isHolding = false
-        dispatchMotionEvent(activeDownTime, now, MotionEvent.ACTION_UP, x, y, pointerId = 7)
+        executor.execute {
+            if (!isHolding) return@execute
+            isHolding = false
+            val eventTime = SystemClock.uptimeMillis()
+            injectEventSafe(currentDownTime, eventTime, MotionEvent.ACTION_UP, x, y)
+        }
     }
 
     override fun injectTap(x: Float, y: Float) {
-        val downTime = SystemClock.uptimeMillis()
-        dispatchMotionEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, pointerId = 8)
-        SystemClock.sleep(24)
-        val upTime = SystemClock.uptimeMillis()
-        dispatchMotionEvent(downTime, upTime, MotionEvent.ACTION_UP, x, y, pointerId = 8)
+        executor.execute {
+            val downTime = SystemClock.uptimeMillis()
+            injectEventSafe(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
+            try {
+                Thread.sleep(25L)
+            } catch (_: InterruptedException) {
+            }
+            val upTime = SystemClock.uptimeMillis()
+            injectEventSafe(downTime, upTime, MotionEvent.ACTION_UP, x, y)
+        }
     }
 
     override fun destroy() {
+        isHolding = false
+        executor.shutdownNow()
         exitProcess(0)
     }
 }
