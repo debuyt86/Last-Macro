@@ -84,23 +84,20 @@ class HoldDragTriggerView(
                     else -> false
                 }
             } else {
+                // Fallback mode (only used if passive getevent monitor is unavailable)
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         activePointerId = event.getPointerId(0)
-                        animatePress(v, pressed = true)
-                        updateVisuals(isPressed = true)
+                        setExternalPressedState(true)
                         onPressStart()
                         true
                     }
-                    MotionEvent.ACTION_MOVE -> {
-                        true
-                    }
+                    MotionEvent.ACTION_MOVE -> true
                     MotionEvent.ACTION_POINTER_UP -> {
                         val pointerIndex = event.actionIndex
                         if (event.getPointerId(pointerIndex) == activePointerId) {
                             activePointerId = MotionEvent.INVALID_POINTER_ID
-                            animatePress(v, pressed = false)
-                            updateVisuals(isPressed = false)
+                            setExternalPressedState(false)
                             onReleaseTrigger()
                         }
                         true
@@ -108,8 +105,7 @@ class HoldDragTriggerView(
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
                             activePointerId = MotionEvent.INVALID_POINTER_ID
-                            animatePress(v, pressed = false)
-                            updateVisuals(isPressed = false)
+                            setExternalPressedState(false)
                             onReleaseTrigger()
                         }
                         true
@@ -123,6 +119,46 @@ class HoldDragTriggerView(
         layoutParams = params
         updateVisuals(isPressed = false)
         helper.windowManager.addView(button, params)
+    }
+
+    /**
+     * Passive monitor active hone par HOLD DRAG ko FLAG_NOT_TOUCHABLE bana deta hai
+     * taaki left-hand joystick par kabhi koi interference ya cancel na ho.
+     */
+    fun setPassThroughMode(passThrough: Boolean) {
+        val v = buttonView ?: return
+        val p = layoutParams ?: return
+        p.flags = if (passThrough) {
+            p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        if (v.isAttachedToWindow) {
+            try {
+                helper.windowManager.updateViewLayout(v, p)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun getScreenCenterAndRadius(): Triple<Float, Float, Float> {
+        val v = buttonView
+        val p = layoutParams
+        val defaultSize = helper.dp(64).toFloat()
+        if (v != null && v.isAttachedToWindow && v.width > 0) {
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            val radius = v.width / 2f
+            return Triple(loc[0] + radius, loc[1] + v.height / 2f, radius)
+        }
+        val radius = defaultSize / 2f
+        return Triple((p?.x ?: 650) + radius, (p?.y ?: 420) + radius, radius)
+    }
+
+    fun setExternalPressedState(pressed: Boolean) {
+        val v = buttonView ?: return
+        animatePress(v, pressed)
+        updateVisuals(isPressed = pressed)
     }
 
     fun updateVisuals(isPressed: Boolean) {
