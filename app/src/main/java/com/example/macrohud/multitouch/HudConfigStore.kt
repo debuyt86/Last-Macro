@@ -32,6 +32,11 @@ class HudConfigStore(context: Context) {
         get() = prefs.getInt("active_count", 3).coerceIn(1, 4)
         set(value) = prefs.edit().putInt("active_count", value.coerceIn(1, 4)).apply()
 
+    // GG Game Space style: ON hone par B1 Press par chalega, aur B2 (Release Tap) -> B3 -> B4 Release par chalenge
+    var isB2ReleaseTapEnabled: Boolean
+        get() = prefs.getBoolean("b2_release_tap_enabled", true)
+        set(value) = prefs.edit().putBoolean("b2_release_tap_enabled", value).apply()
+
     fun getSequenceButton(id: Int): HudButtonState {
         val defaultX = 220 + (id - 1) * 140
         val defaultY = 260
