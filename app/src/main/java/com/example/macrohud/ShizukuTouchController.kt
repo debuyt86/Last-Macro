@@ -9,13 +9,14 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import com.example.macrohud.joystickfix.PassiveTouchMonitor
 import rikka.shizuku.Shizuku
 
 class ShizukuTouchController(private val context: Context? = null) {
 
     companion object {
         private const val TAG = "ShizukuTouchController"
-        private const val MOVE_THROTTLE_MS = 12L
+        private const val POLL_INTERVAL_MS = 16L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -29,16 +30,14 @@ class ShizukuTouchController(private val context: Context? = null) {
     private var isBound = false
 
     @Volatile
-    private var isHolding = false
-
-    @Volatile
-    private var lastMoveDispatchMs = 0L
+    private var isPollingPassive = false
 
     @Volatile
     var lastStatus: String = "Connecting to Shizuku..."
         private set
 
     var onStatusChanged: ((ready: Boolean, status: String) -> Unit)? = null
+    var onPassiveTriggerEvent: ((event: Int) -> Unit)? = null
 
     private val appId: String
         get() = context?.packageName ?: BuildConfig.APPLICATION_ID
@@ -63,8 +62,32 @@ class ShizukuTouchController(private val context: Context? = null) {
         override fun onServiceDisconnected(name: ComponentName?) {
             touchService = null
             isBound = false
-            isHolding = false
+            isPollingPassive = false
             notifyStatus(false, "ERR:TouchUserService disconnected")
+        }
+    }
+
+    private val passivePollRunnable = object : Runnable {
+        override fun run() {
+            if (!isPollingPassive) return
+            val svc = touchService
+            if (svc != null) {
+                try {
+                    var ev = svc.pollPassiveTriggerEvent()
+                    while (ev != PassiveTouchMonitor.EVENT_NONE) {
+                        val dispatched = ev
+                        mainHandler.post {
+                            onPassiveTriggerEvent?.invoke(dispatched)
+                        }
+                        ev = svc.pollPassiveTriggerEvent()
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "pollPassiveTriggerEvent failed", t)
+                }
+            }
+            if (isPollingPassive) {
+                workerHandler.postDelayed(this, POLL_INTERVAL_MS)
+            }
         }
     }
 
@@ -97,6 +120,7 @@ class ShizukuTouchController(private val context: Context? = null) {
     }
 
     fun unbind() {
+        stopPassiveMonitor()
         try {
             if (isBound) {
                 Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
@@ -106,7 +130,6 @@ class ShizukuTouchController(private val context: Context? = null) {
         } finally {
             touchService = null
             isBound = false
-            isHolding = false
         }
     }
 
@@ -133,63 +156,54 @@ class ShizukuTouchController(private val context: Context? = null) {
         }
     }
 
-    private fun ensureBoundIfNeeded() {
-        if (!isBound && isShizukuReady()) {
-            bind()
-        }
-    }
-
-    fun injectDown(x: Float, y: Float) {
-        ensureBoundIfNeeded()
-        isHolding = true
-        lastMoveDispatchMs = 0L
+    fun startPassiveMonitor(
+        centerX: Float,
+        centerY: Float,
+        radius: Float,
+        screenW: Int,
+        screenH: Int,
+        rotation: Int,
+        onResult: (started: Boolean) -> Unit
+    ) {
         workerHandler.post {
             val svc = touchService
             if (svc == null) {
-                notifyStatus(false, "ERR:TouchService not ready")
+                mainHandler.post { onResult(false) }
                 return@post
             }
-            try {
-                svc.injectDown(x, y)
-                val st = svc.status ?: "OK"
-                if (st.startsWith("ERR:")) {
-                    notifyStatus(false, st)
+            val started = try {
+                svc.startPassiveMonitor(centerX, centerY, radius, screenW, screenH, rotation)
+            } catch (t: Throwable) {
+                Log.e(TAG, "startPassiveMonitor failed", t)
+                false
+            }
+
+            if (started) {
+                if (!isPollingPassive) {
+                    isPollingPassive = true
+                    workerHandler.removeCallbacks(passivePollRunnable)
+                    workerHandler.post(passivePollRunnable)
                 }
-            } catch (t: Throwable) {
-                notifyStatus(false, "ERR:injectDown (${t.message})")
             }
+            mainHandler.post { onResult(started) }
         }
     }
 
-    fun injectMove(x: Float, y: Float) {
-        if (!isHolding) return
-        val now = System.currentTimeMillis()
-        if (now - lastMoveDispatchMs < MOVE_THROTTLE_MS) return
-        lastMoveDispatchMs = now
-
+    fun stopPassiveMonitor() {
+        isPollingPassive = false
+        workerHandler.removeCallbacks(passivePollRunnable)
         workerHandler.post {
             try {
-                touchService?.injectMove(x, y)
-            } catch (t: Throwable) {
-                Log.e(TAG, "injectMove failed", t)
-            }
-        }
-    }
-
-    fun injectUp(x: Float, y: Float) {
-        if (!isHolding) return
-        isHolding = false
-        workerHandler.post {
-            try {
-                touchService?.injectUp(x, y)
-            } catch (t: Throwable) {
-                Log.e(TAG, "injectUp failed", t)
+                touchService?.stopPassiveMonitor()
+            } catch (_: Throwable) {
             }
         }
     }
 
     fun injectTap(x: Float, y: Float) {
-        ensureBoundIfNeeded()
+        if (!isBound && isShizukuReady()) {
+            bind()
+        }
         workerHandler.post {
             val svc = touchService
             if (svc == null) {
@@ -208,15 +222,9 @@ class ShizukuTouchController(private val context: Context? = null) {
         }
     }
 
-    fun releaseIfHolding(x: Float, y: Float) {
-        if (isHolding) {
-            injectUp(x, y)
-        }
-    }
-
     fun destroy() {
-        isHolding = false
         onStatusChanged = null
+        onPassiveTriggerEvent = null
         unbind()
         workerHandler.removeCallbacksAndMessages(null)
         workerThread.quitSafely()
