@@ -11,21 +11,39 @@ class TouchUserService : ITouchService.Stub() {
     private val safeInjector = JoystickSafeInjector()
     private val passiveMonitor = PassiveTouchMonitor()
 
+    init {
+        passiveMonitor.onJoystickMove = { x, y ->
+            executor.execute {
+                safeInjector.onLiveJoystickMove(x, y)
+            }
+        }
+        passiveMonitor.onJoystickUp = { _, _ ->
+            executor.execute {
+                safeInjector.releaseJoystickTakeover()
+            }
+        }
+        passiveMonitor.onHoldTriggerDown = {
+            executor.execute {
+                safeInjector.releaseJoystickTakeover()
+            }
+        }
+    }
+
     override fun injectDown(x: Float, y: Float) {
-        // Unused in joystick-safe mode
+        // Unused in passive pass-through mode
     }
 
     override fun injectMove(x: Float, y: Float) {
-        // Unused in joystick-safe mode
+        // Unused in passive pass-through mode
     }
 
     override fun injectUp(x: Float, y: Float) {
-        // Unused in joystick-safe mode
+        // Unused in passive pass-through mode
     }
 
     override fun injectTap(x: Float, y: Float) {
         executor.execute {
-            safeInjector.injectJoystickSafeTap(x, y)
+            safeInjector.injectJoystickSafeTap(x, y, passiveMonitor)
         }
     }
 
@@ -45,6 +63,9 @@ class TouchUserService : ITouchService.Stub() {
     }
 
     override fun stopPassiveMonitor() {
+        executor.execute {
+            safeInjector.releaseJoystickTakeover()
+        }
         passiveMonitor.stop()
     }
 
