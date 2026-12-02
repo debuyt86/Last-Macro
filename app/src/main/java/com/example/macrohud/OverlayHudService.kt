@@ -15,11 +15,13 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
+import android.view.Surface
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import com.example.macrohud.joystickfix.PassiveTouchMonitor
 import com.example.macrohud.multitouch.HoldDragTriggerView
 import com.example.macrohud.multitouch.HudConfigStore
 import com.example.macrohud.multitouch.MultiTouchWindowHelper
@@ -54,11 +56,29 @@ class OverlayHudService : Service() {
 
         touchController.onStatusChanged = { ready, msg ->
             updateStatusDot(ready)
+            if (ready && configStore.isMasterLocked) {
+                syncPassiveMonitorState()
+            }
             if (!ready && msg.startsWith("ERR:")) {
                 val now = System.currentTimeMillis()
                 if (now - lastErrorToastTime > 3000L) {
                     lastErrorToastTime = now
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        touchController.onPassiveTriggerEvent = { event ->
+            if (configStore.isMasterLocked) {
+                when (event) {
+                    PassiveTouchMonitor.EVENT_PRESSED -> {
+                        sequenceManager.cancelPendingSequence()
+                        holdDragTrigger.setExternalPressedState(true)
+                    }
+                    PassiveTouchMonitor.EVENT_RELEASED -> {
+                        holdDragTrigger.setExternalPressedState(false)
+                        sequenceManager.executeLockedSequenceOnce()
+                    }
                 }
             }
         }
@@ -83,6 +103,7 @@ class OverlayHudService : Service() {
         createTopControlBar()
         holdDragTrigger.attach()
         sequenceManager.rebuild()
+        syncPassiveMonitorState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -91,6 +112,43 @@ class OverlayHudService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun getCurrentDisplayRotation(): Int {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.rotation ?: Surface.ROTATION_0
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.rotation
+            }
+        } catch (_: Throwable) {
+            Surface.ROTATION_0
+        }
+    }
+
+    private fun syncPassiveMonitorState() {
+        if (!configStore.isMasterLocked) {
+            touchController.stopPassiveMonitor()
+            holdDragTrigger.setPassThroughMode(false)
+            return
+        }
+
+        val (cx, cy, radius) = holdDragTrigger.getScreenCenterAndRadius()
+        val (screenW, screenH) = windowHelper.getScreenBounds()
+        val rotation = getCurrentDisplayRotation()
+
+        touchController.startPassiveMonitor(
+            centerX = cx,
+            centerY = cy,
+            radius = radius,
+            screenW = screenW,
+            screenH = screenH,
+            rotation = rotation
+        ) { started ->
+            // Agar passive monitor start ho gaya toh HOLD DRAG 100% pass-through ho jayega (Zero Joystick Drop)
+            holdDragTrigger.setPassThroughMode(started && configStore.isMasterLocked)
+        }
+    }
 
     private fun startAsSpecialUseForegroundService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -227,10 +285,11 @@ class OverlayHudService : Service() {
         updateMasterLockVisuals()
         holdDragTrigger.updateVisuals(isPressed = false)
         sequenceManager.updateTouchability()
+        syncPassiveMonitorState()
 
         Toast.makeText(
             this,
-            if (configStore.isMasterLocked) "LOCKED: Multi-Touch Ready" else "UNLOCKED: Drag HUD",
+            if (configStore.isMasterLocked) "LOCKED: Joystick-Safe Mode ON" else "UNLOCKED: Drag HUD",
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -252,6 +311,9 @@ class OverlayHudService : Service() {
         clampTopBarToBounds()
         holdDragTrigger.clampToBounds()
         sequenceManager.clampToBounds()
+        if (configStore.isMasterLocked) {
+            syncPassiveMonitorState()
+        }
     }
 
     private fun clampTopBarToBounds() {
@@ -270,6 +332,7 @@ class OverlayHudService : Service() {
     }
 
     override fun onDestroy() {
+        touchController.stopPassiveMonitor()
         sequenceManager.destroy()
         holdDragTrigger.detach()
         windowHelper.clearActiveRipples()
