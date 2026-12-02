@@ -72,8 +72,8 @@ class OverlayHudService : Service() {
             if (configStore.isMasterLocked) {
                 when (event) {
                     PassiveTouchMonitor.EVENT_PRESSED -> {
-                        sequenceManager.cancelPendingSequence()
                         holdDragTrigger.setExternalPressedState(true)
+                        sequenceManager.executeOnPress()
                     }
                     PassiveTouchMonitor.EVENT_RELEASED -> {
                         holdDragTrigger.setExternalPressedState(false)
@@ -95,7 +95,7 @@ class OverlayHudService : Service() {
             context = this,
             helper = windowHelper,
             configStore = configStore,
-            onPressStart = { sequenceManager.cancelPendingSequence() },
+            onPressStart = { sequenceManager.executeOnPress() },
             onReleaseTrigger = { sequenceManager.executeLockedSequenceOnce() }
         )
 
@@ -145,7 +145,6 @@ class OverlayHudService : Service() {
             screenH = screenH,
             rotation = rotation
         ) { started ->
-            // Agar passive monitor start ho gaya toh HOLD DRAG 100% pass-through ho jayega (Zero Joystick Drop)
             holdDragTrigger.setPassThroughMode(started && configStore.isMasterLocked)
         }
     }
@@ -289,7 +288,7 @@ class OverlayHudService : Service() {
 
         Toast.makeText(
             this,
-            if (configStore.isMasterLocked) "LOCKED: Joystick-Safe Mode ON" else "UNLOCKED: Drag HUD",
+            if (configStore.isMasterLocked) "LOCKED: B2 Release Tap Ready" else "UNLOCKED: Drag HUD",
             Toast.LENGTH_SHORT
         ).show()
     }
