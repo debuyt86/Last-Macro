@@ -8,6 +8,8 @@ import android.view.MotionEvent
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 class TouchUserService : ITouchService.Stub() {
@@ -16,9 +18,10 @@ class TouchUserService : ITouchService.Stub() {
         private const val TAG = "TouchUserService"
         private const val INJECT_MODE_ASYNC = 0
         private const val MOVE_THROTTLE_MS = 12L
+        private const val HOLD_HEARTBEAT_MS = 35L
     }
 
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newSingleThreadScheduledExecutor()
 
     private var inputManagerObj: Any? = null
     private var injectMethod: Method? = null
@@ -36,6 +39,14 @@ class TouchUserService : ITouchService.Stub() {
     @Volatile
     private var lastMoveTime = 0L
 
+    @Volatile
+    private var currentHoldX = 0f
+
+    @Volatile
+    private var currentHoldY = 0f
+
+    private var holdHeartbeatTask: ScheduledFuture<*>? = null
+
     init {
         initInputManager()
     }
@@ -50,7 +61,7 @@ class TouchUserService : ITouchService.Stub() {
             setDisplayIdMethod = null
         }
 
-        // 1. Android 14+ (API 34+) ke liye InputManagerGlobal try karein
+        // 1. Android 14+ (API 34+) ke liye InputManagerGlobal
         try {
             val globalClass = Class.forName("android.hardware.input.InputManagerGlobal")
             val getInstance = globalClass.getMethod("getInstance")
@@ -101,9 +112,7 @@ class TouchUserService : ITouchService.Stub() {
         x: Float,
         y: Float
     ) {
-        val im = inputManagerObj
-        val method = injectMethod
-        if (im == null || method == null) {
+        if (inputManagerObj == null || injectMethod == null) {
             initInputManager()
         }
         val activeIm = inputManagerObj ?: return
@@ -167,17 +176,44 @@ class TouchUserService : ITouchService.Stub() {
         }
     }
 
+    private fun startHoldHeartbeat() {
+        stopHoldHeartbeat()
+        holdHeartbeatTask = executor.scheduleAtFixedRate({
+            if (!isHolding) {
+                stopHoldHeartbeat()
+                return@scheduleAtFixedRate
+            }
+            val now = SystemClock.uptimeMillis()
+            // Agar finger stationary hai, toh continuous hold banaye rakhne ke liye ACTION_MOVE bhejein
+            if (now - lastMoveTime >= HOLD_HEARTBEAT_MS) {
+                lastMoveTime = now
+                injectEventSafe(currentDownTime, now, MotionEvent.ACTION_MOVE, currentHoldX, currentHoldY)
+            }
+        }, HOLD_HEARTBEAT_MS, HOLD_HEARTBEAT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopHoldHeartbeat() {
+        holdHeartbeatTask?.cancel(false)
+        holdHeartbeatTask = null
+    }
+
     override fun injectDown(x: Float, y: Float) {
         executor.execute {
+            stopHoldHeartbeat()
             val now = SystemClock.uptimeMillis()
             currentDownTime = now
             lastMoveTime = now
+            currentHoldX = x
+            currentHoldY = y
             isHolding = true
             injectEventSafe(now, now, MotionEvent.ACTION_DOWN, x, y)
+            startHoldHeartbeat()
         }
     }
 
     override fun injectMove(x: Float, y: Float) {
+        currentHoldX = x
+        currentHoldY = y
         val now = SystemClock.uptimeMillis()
         if (!isHolding || (now - lastMoveTime) < MOVE_THROTTLE_MS) return
         lastMoveTime = now
@@ -185,14 +221,17 @@ class TouchUserService : ITouchService.Stub() {
         executor.execute {
             if (!isHolding) return@execute
             val eventTime = SystemClock.uptimeMillis()
-            injectEventSafe(currentDownTime, eventTime, MotionEvent.ACTION_MOVE, x, y)
+            injectEventSafe(currentDownTime, eventTime, MotionEvent.ACTION_MOVE, currentHoldX, currentHoldY)
         }
     }
 
     override fun injectUp(x: Float, y: Float) {
         executor.execute {
+            stopHoldHeartbeat()
             if (!isHolding) return@execute
             isHolding = false
+            currentHoldX = x
+            currentHoldY = y
             val eventTime = SystemClock.uptimeMillis()
             injectEventSafe(currentDownTime, eventTime, MotionEvent.ACTION_UP, x, y)
         }
@@ -200,6 +239,12 @@ class TouchUserService : ITouchService.Stub() {
 
     override fun injectTap(x: Float, y: Float) {
         executor.execute {
+            if (isHolding) {
+                stopHoldHeartbeat()
+                isHolding = false
+                val clearTime = SystemClock.uptimeMillis()
+                injectEventSafe(currentDownTime, clearTime, MotionEvent.ACTION_UP, currentHoldX, currentHoldY)
+            }
             val downTime = SystemClock.uptimeMillis()
             injectEventSafe(downTime, downTime, MotionEvent.ACTION_DOWN, x, y)
             try {
@@ -217,6 +262,7 @@ class TouchUserService : ITouchService.Stub() {
 
     override fun destroy() {
         isHolding = false
+        stopHoldHeartbeat()
         executor.shutdownNow()
         exitProcess(0)
     }
