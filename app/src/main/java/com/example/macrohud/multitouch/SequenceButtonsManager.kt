@@ -337,7 +337,7 @@ class SequenceButtonsManager(
 
     /**
      * Trigger PRESS (ACTION_DOWN) par call hota hai:
-     * Agar B2 Release Tap ON hai, toh B1 turant Press par tap hoga (GG Game Space style).
+     * Agar B2 Release Tap ON hai, toh B1 apne delay ke hisaab se Press par chalega.
      */
     fun executeOnPress() {
         cancelPendingSequence()
@@ -361,8 +361,8 @@ class SequenceButtonsManager(
 
     /**
      * Trigger RELEASE (ACTION_UP) par call hota hai:
-     * - B2 Release Tap ON: B2 (Release Tap) -> B3 -> B4 order mein chalenge.
-     * - B2 Release Tap OFF: B1 -> B2 -> B3 -> B4 sab release par chalenge.
+     * Har locked button apne INDEPENDENT delayMs ke hisaab se fire hoga
+     * (B2 ka delay ab B3 ya B4 ko block/delay nahi karega).
      */
     fun executeLockedSequenceOnce() {
         cancelPendingSequence()
@@ -376,16 +376,19 @@ class SequenceButtonsManager(
 
         if (lockedHolders.isEmpty()) return
 
-        var cumulativeDelayMs = 0L
         for (holder in lockedHolders) {
-            val stepDelay: Long = holder.state.delayMs.coerceAtLeast(0L)
-            cumulativeDelayMs += stepDelay
+            val independentDelayMs: Long = holder.state.delayMs.coerceAtLeast(0L)
 
             val tapRunnable = Runnable {
                 fireSingleButton(holder)
             }
             sequenceRunnables.add(tapRunnable)
-            mainHandler.postDelayed(tapRunnable, cumulativeDelayMs)
+
+            if (independentDelayMs == 0L) {
+                mainHandler.post(tapRunnable)
+            } else {
+                mainHandler.postDelayed(tapRunnable, independentDelayMs)
+            }
         }
     }
 
@@ -405,9 +408,8 @@ class SequenceButtonsManager(
             setPadding(helper.dp(20), helper.dp(16), helper.dp(20), helper.dp(8))
         }
 
-        // GG Game Space B2 Release Tap Mode Toggle
         val cbReleaseTap = CheckBox(context).apply {
-            text = "B2 Release Tap Mode (Press: B1 | Release: B2→B3→B4)"
+            text = "B2 Release Tap Mode (Press: B1 | Release: B2, B3, B4)"
             isChecked = configStore.isB2ReleaseTapEnabled
             textSize = 13f
             setPadding(0, 0, 0, helper.dp(10))
@@ -485,7 +487,7 @@ class SequenceButtonsManager(
         scroll.addView(root)
 
         val dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Sequence Timing & B2 Release")
+            .setTitle("Sequence Timing (Independent ms)")
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 configStore.isB2ReleaseTapEnabled = cbReleaseTap.isChecked
@@ -501,11 +503,7 @@ class SequenceButtonsManager(
                 }
                 Toast.makeText(
                     context,
-                    if (configStore.isB2ReleaseTapEnabled) {
-                        "Saved: B2 Release Tap ON"
-                    } else {
-                        "Saved: Standard Sequence Mode"
-                    },
+                    "Saved! Har button ab apne khud ke ms par chalega.",
                     Toast.LENGTH_SHORT
                 ).show()
             }
