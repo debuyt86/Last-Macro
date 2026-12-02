@@ -18,6 +18,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.OvershootInterpolator
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -80,9 +81,8 @@ class SequenceButtonsManager(
         }
 
         val circle = TextView(context).apply {
-            text = "B${state.id}"
             gravity = Gravity.CENTER
-            textSize = 12f
+            textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }
@@ -239,16 +239,27 @@ class SequenceButtonsManager(
     private fun updateButtonVisuals(holder: SequenceButtonHolder, totalCount: Int) {
         val locked = holder.state.isLocked
         val masterLocked = configStore.isMasterLocked
+        val isB2ReleaseMode = (holder.state.id == 2 && configStore.isB2ReleaseTapEnabled)
+
         holder.mainCircle.apply {
+            text = if (isB2ReleaseMode) "B2\nREL" else "B${holder.state.id}"
             alpha = if (masterLocked) 0.72f else 0.88f
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(
-                    if (locked) Color.parseColor("#059669") else Color.parseColor("#334155")
+                    when {
+                        locked && isB2ReleaseMode -> Color.parseColor("#0284C7")
+                        locked -> Color.parseColor("#059669")
+                        else -> Color.parseColor("#334155")
+                    }
                 )
                 setStroke(
                     helper.dp(2),
-                    if (locked) Color.parseColor("#6EE7B7") else Color.parseColor("#94A3B8")
+                    when {
+                        locked && isB2ReleaseMode -> Color.parseColor("#7DD3FC")
+                        locked -> Color.parseColor("#6EE7B7")
+                        else -> Color.parseColor("#94A3B8")
+                    }
                 )
             }
         }
@@ -312,11 +323,54 @@ class SequenceButtonsManager(
         }
     }
 
+    private fun fireSingleButton(holder: SequenceButtonHolder) {
+        if (!holder.state.isLocked || !configStore.isMasterLocked) return
+        val loc = IntArray(2)
+        holder.mainCircle.getLocationOnScreen(loc)
+        val tapX = loc[0] + (holder.mainCircle.width / 2f)
+        val tapY = loc[1] + (holder.mainCircle.height / 2f)
+
+        animateButtonFire(holder)
+        helper.spawnTouchRipple(tapX, tapY, Color.parseColor("#38BDF8"))
+        onInjectTap(tapX, tapY)
+    }
+
+    /**
+     * Trigger PRESS (ACTION_DOWN) par call hota hai:
+     * Agar B2 Release Tap ON hai, toh B1 turant Press par tap hoga (GG Game Space style).
+     */
+    fun executeOnPress() {
+        cancelPendingSequence()
+
+        if (!configStore.isMasterLocked || !configStore.isB2ReleaseTapEnabled) return
+
+        val b1Holder = sequenceHolders[1] ?: return
+        if (!b1Holder.state.isLocked) return
+
+        val delayMs = b1Holder.state.delayMs.coerceAtLeast(0L)
+        if (delayMs == 0L) {
+            fireSingleButton(b1Holder)
+        } else {
+            val tapRunnable = Runnable {
+                fireSingleButton(b1Holder)
+            }
+            sequenceRunnables.add(tapRunnable)
+            mainHandler.postDelayed(tapRunnable, delayMs)
+        }
+    }
+
+    /**
+     * Trigger RELEASE (ACTION_UP) par call hota hai:
+     * - B2 Release Tap ON: B2 (Release Tap) -> B3 -> B4 order mein chalenge.
+     * - B2 Release Tap OFF: B1 -> B2 -> B3 -> B4 sab release par chalenge.
+     */
     fun executeLockedSequenceOnce() {
         cancelPendingSequence()
 
         val activeCount = configStore.activeButtonCount.coerceIn(1, 4)
-        val lockedHolders = (1..activeCount)
+        val startId = if (configStore.isB2ReleaseTapEnabled) 2 else 1
+
+        val lockedHolders = (startId..activeCount)
             .mapNotNull { sequenceHolders[it] }
             .filter { it.state.isLocked }
 
@@ -328,16 +382,7 @@ class SequenceButtonsManager(
             cumulativeDelayMs += stepDelay
 
             val tapRunnable = Runnable {
-                if (holder.state.isLocked && configStore.isMasterLocked) {
-                    val loc = IntArray(2)
-                    holder.mainCircle.getLocationOnScreen(loc)
-                    val tapX = loc[0] + (holder.mainCircle.width / 2f)
-                    val tapY = loc[1] + (holder.mainCircle.height / 2f)
-
-                    animateButtonFire(holder)
-                    helper.spawnTouchRipple(tapX, tapY, Color.parseColor("#38BDF8"))
-                    onInjectTap(tapX, tapY)
-                }
+                fireSingleButton(holder)
             }
             sequenceRunnables.add(tapRunnable)
             mainHandler.postDelayed(tapRunnable, cumulativeDelayMs)
@@ -360,6 +405,15 @@ class SequenceButtonsManager(
             setPadding(helper.dp(20), helper.dp(16), helper.dp(20), helper.dp(8))
         }
 
+        // GG Game Space B2 Release Tap Mode Toggle
+        val cbReleaseTap = CheckBox(context).apply {
+            text = "B2 Release Tap Mode (Press: B1 | Release: B2→B3→B4)"
+            isChecked = configStore.isB2ReleaseTapEnabled
+            textSize = 13f
+            setPadding(0, 0, 0, helper.dp(10))
+        }
+        root.addView(cbReleaseTap)
+
         val activeCount = configStore.activeButtonCount.coerceIn(1, 4)
         val delayInputs = mutableMapOf<Int, EditText>()
 
@@ -372,9 +426,14 @@ class SequenceButtonsManager(
                 setPadding(0, helper.dp(6), 0, helper.dp(6))
             }
 
-            val statusTag = if (state.isLocked) "LOCKED" else "UNLOCKED"
+            val roleTag = when {
+                id == 1 && cbReleaseTap.isChecked -> "PRESS"
+                id == 2 && cbReleaseTap.isChecked -> "RELEASE"
+                else -> if (state.isLocked) "LOCKED" else "UNLOCKED"
+            }
+
             val label = TextView(context).apply {
-                text = "B$id ($statusTag) delay (ms):"
+                text = "B$id ($roleTag) delay (ms):"
                 textSize = 14f
                 layoutParams = LinearLayout.LayoutParams(
                     0,
@@ -403,6 +462,7 @@ class SequenceButtonsManager(
             setOnClickListener {
                 val current = configStore.activeButtonCount
                 if (current < 4) {
+                    configStore.isB2ReleaseTapEnabled = cbReleaseTap.isChecked
                     delayInputs.forEach { (id, editText) ->
                         val parsed = editText.text.toString().toLongOrNull() ?: 45L
                         val st = configStore.getSequenceButton(id)
@@ -425,17 +485,29 @@ class SequenceButtonsManager(
         scroll.addView(root)
 
         val dialog = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Sequence Timing (ms)")
+            .setTitle("Sequence Timing & B2 Release")
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
+                configStore.isB2ReleaseTapEnabled = cbReleaseTap.isChecked
                 delayInputs.forEach { (id, editText) ->
                     val parsed = editText.text.toString().toLongOrNull() ?: 0L
                     val st = configStore.getSequenceButton(id)
                     val updated = st.copy(delayMs = parsed.coerceAtLeast(0L))
                     configStore.saveSequenceButton(updated)
-                    sequenceHolders[id]?.state?.delayMs = updated.delayMs
+                    sequenceHolders[id]?.let { holder ->
+                        holder.state.delayMs = updated.delayMs
+                        updateButtonVisuals(holder, configStore.activeButtonCount)
+                    }
                 }
-                Toast.makeText(context, "Sequence delays saved.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    if (configStore.isB2ReleaseTapEnabled) {
+                        "Saved: B2 Release Tap ON"
+                    } else {
+                        "Saved: Standard Sequence Mode"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             .setNegativeButton("Cancel", null)
             .create()
