@@ -16,7 +16,7 @@ class PassiveTouchMonitor {
         const val EVENT_RELEASED = 2
     }
 
-    private data class TouchDeviceInfo(
+    data class TouchDeviceInfo(
         val path: String,
         val maxX: Int,
         val maxY: Int
@@ -56,7 +56,47 @@ class PassiveTouchMonitor {
     @Volatile
     private var displayRotation = Surface.ROTATION_0
 
+    @Volatile
+    private var joystickSlotId: Int = -1
+
+    @Volatile
+    var isJoystickFingerDown: Boolean = false
+        private set
+
+    @Volatile
+    var joystickX: Float = 0f
+        private set
+
+    @Volatile
+    var joystickY: Float = 0f
+        private set
+
+    var onJoystickMove: ((Float, Float) -> Unit)? = null
+    var onJoystickUp: ((Float, Float) -> Unit)? = null
+    var onHoldTriggerDown: (() -> Unit)? = null
+
     private val eventQueue = ConcurrentLinkedQueue<Int>()
+
+    fun getDevicePath(): String? = deviceInfo?.path
+
+    fun mapScreenToRaw(screenX: Float, screenY: Float): Pair<Int, Int>? {
+        val info = deviceInfo ?: return null
+        val w = screenW.toFloat().coerceAtLeast(1f)
+        val h = screenH.toFloat().coerceAtLeast(1f)
+        val sx = (screenX / w).coerceIn(0f, 1f)
+        val sy = (screenY / h).coerceIn(0f, 1f)
+
+        val (nx, ny) = when (displayRotation) {
+            Surface.ROTATION_90 -> Pair(1f - sy, sx)
+            Surface.ROTATION_180 -> Pair(1f - sx, 1f - sy)
+            Surface.ROTATION_270 -> Pair(sy, 1f - sx)
+            else -> Pair(sx, sy)
+        }
+
+        val rawX = (nx.coerceIn(0f, 1f) * info.maxX).toInt()
+        val rawY = (ny.coerceIn(0f, 1f) * info.maxY).toInt()
+        return Pair(rawX, rawY)
+    }
 
     fun start(
         centerX: Float,
@@ -108,6 +148,8 @@ class PassiveTouchMonitor {
 
     fun stop() {
         running = false
+        joystickSlotId = -1
+        isJoystickFingerDown = false
         try {
             getEventProcess?.destroy()
         } catch (_: Throwable) {
@@ -205,7 +247,7 @@ class PassiveTouchMonitor {
                         }
                     }
                 } else if (type == "EV_SYN" && code == "SYN_REPORT") {
-                    slots.values.forEach { slot ->
+                    for ((slotId, slot) in slots) {
                         if (slot.pendingDown) {
                             slot.pendingDown = false
                             slot.isDown = true
@@ -216,15 +258,35 @@ class PassiveTouchMonitor {
                             )
                             if (dist <= targetRadius * 1.2f) {
                                 slot.isHoldTriggerSlot = true
+                                onHoldTriggerDown?.invoke()
                                 eventQueue.offer(EVENT_PRESSED)
+                            } else if (joystickSlotId == -1 || sx < screenW * 0.55f) {
+                                // Left side / non-trigger finger ko joystick slot ke roop mein track karein
+                                joystickSlotId = slotId
+                                isJoystickFingerDown = true
+                                joystickX = sx
+                                joystickY = sy
                             }
+                        } else if (slot.isDown && slotId == joystickSlotId) {
+                            val (sx, sy) = mapRawToScreen(slot.rawX, slot.rawY, info)
+                            joystickX = sx
+                            joystickY = sy
+                            onJoystickMove?.invoke(sx, sy)
                         }
+
                         if (slot.pendingUp) {
                             slot.pendingUp = false
                             slot.isDown = false
                             if (slot.isHoldTriggerSlot) {
                                 slot.isHoldTriggerSlot = false
                                 eventQueue.offer(EVENT_RELEASED)
+                            }
+                            if (slotId == joystickSlotId) {
+                                val lastX = joystickX
+                                val lastY = joystickY
+                                joystickSlotId = -1
+                                isJoystickFingerDown = false
+                                onJoystickUp?.invoke(lastX, lastY)
                             }
                         }
                     }
@@ -236,6 +298,8 @@ class PassiveTouchMonitor {
             }
         } finally {
             running = false
+            joystickSlotId = -1
+            isJoystickFingerDown = false
         }
     }
 
